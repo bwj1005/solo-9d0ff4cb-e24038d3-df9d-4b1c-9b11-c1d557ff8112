@@ -8,6 +8,11 @@ services:
       - prices-data:/data
     environment:
       DATABASE: /data/prices.db
+      # 演练副本默认放在正式库同卷的 /data/drill 下（见 app.py 的 DRILL_DIR 默认值）。
+      DRILL_DIR: /data/drill
+      # 自测开关：允许通过演练接口注入复制/校验故障，验证“复制失败旧副本仍可用”。
+      # 生产环境请改为 "0" 或删除该行。
+      DRILL_ENABLE_FAULTS: "1"
       PORT: "8000"
       # SECRET_KEY only signs flash cookies for this local sample app.
       SECRET_KEY: "sample-only-secret"

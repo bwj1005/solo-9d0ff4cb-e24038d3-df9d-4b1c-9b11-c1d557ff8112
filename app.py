@@ -1,14 +1,20 @@
-"""Flask app: sample price list, batch pricing, and undo/recovery page."""
+"""Flask app: sample price list, batch pricing, undo/recovery, and a drill page.
+
+The production page writes only to the production SQLite database.  The drill
+page (``/drill``) works on a writable copy created online from that database;
+all drill writes are pinned to one copy generation and can never touch the
+production database or a newer copy.
+"""
 from __future__ import annotations
 
 import os
-import sqlite3
 import time
 from pathlib import Path
 
 from flask import Flask, jsonify, request, render_template, redirect, url_for, flash
 
 import db
+import drill
 import recovery
 
 APP_DIR = Path(__file__).resolve().parent
@@ -18,6 +24,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     app = Flask(__name__)
     app.config.update(
         DATABASE=os.environ.get("DATABASE", str(APP_DIR / "data" / "prices.db")),
+        DRILL_DIR=os.environ.get("DRILL_DIR", ""),
+        DRILL_ENABLE_FAULTS=os.environ.get("DRILL_ENABLE_FAULTS", "") == "1",
         SECRET_KEY=os.environ.get("SECRET_KEY", "sample-only-secret"),
         JSON_AS_ASCII=False,
     )
@@ -25,6 +33,10 @@ def create_app(test_config: dict | None = None) -> Flask:
         app.config.update(test_config)
 
     db.init_db(app.config["DATABASE"])
+
+    drill_dir = app.config["DRILL_DIR"] or str(Path(app.config["DATABASE"]).parent / "drill")
+    manager = drill.DrillManager(app.config["DATABASE"], drill_dir)
+    app.extensions["drill_manager"] = manager
 
     @app.template_filter("cents")
     def cents_filter(value: int) -> str:
@@ -51,7 +63,28 @@ def create_app(test_config: dict | None = None) -> Flask:
             undo_success_batch_id=snapshot["undo_success_batch_id"],
             attempts=recovery.undo_attempts(database()),
             undo_result=undo_result,
+            drill=manager.status(),
         )
+
+    def render_drill(undo_result: dict | None = None):
+        state = manager.current()
+        context = {
+            "drill_status": manager.status(),
+            "products": [],
+            "batches": [],
+            "attempts": [],
+            "undo_result": undo_result,
+            "undo_success_batch_id": None,
+        }
+        if state is not None:
+            snapshot = db.state_snapshot(state.db_path)
+            context.update(
+                products=snapshot["products"],
+                batches=snapshot["batches"],
+                attempts=recovery.undo_attempts(state.db_path),
+                undo_success_batch_id=snapshot["undo_success_batch_id"],
+            )
+        return render_template("drill.html", **context)
 
     # ---- HTML pages -----------------------------------------------------
     @app.get("/")
@@ -120,6 +153,103 @@ def create_app(test_config: dict | None = None) -> Flask:
         flash(result.get("cache_note") or result.get("message", ""), category)
         return render_index(undo_result=result, batch_id=batch_id)
 
+    # ---- 演练页（只写演练副本，永远不碰正式库） ---------------------------
+    @app.get("/drill")
+    def drill_page():
+        return render_drill()
+
+    @app.post("/drill/refresh")
+    def drill_refresh():
+        form = request.form
+        try:
+            copy_pause_ms = max(0, min(int(form.get("copy_pause_ms", "0") or 0), 5000))
+        except ValueError:
+            copy_pause_ms = 0
+        fault = form.get("fault") or None
+        if fault and not app.config["DRILL_ENABLE_FAULTS"]:
+            fault = None
+        old = manager.current()
+        try:
+            info = manager.refresh(copy_pause_ms=copy_pause_ms, fault=fault)
+        except drill.DrillError as exc:
+            flash(f"演练副本刷新失败：{exc.message}", "error")
+            return redirect(url_for("drill_page"))
+        action = "创建" if old is None else f"换版（第 {old.generation} 代 → 第 {info['generation']} 代）"
+        flash(
+            f"演练副本{action}完成：{info['product_count']} 个商品、"
+            f"{info['batch_count']} 条流水、快照止于批次 #{info['max_batch_id']}。",
+            "success",
+        )
+        return redirect(url_for("drill_page"))
+
+    @app.post("/drill/pricing")
+    def drill_submit_pricing():
+        form = request.form
+        try:
+            with manager.pin_for_write(form.get("epoch")) as state:
+                ids_raw = form.getlist("product_ids")
+                try:
+                    ids = [int(pid) for pid in ids_raw]
+                except ValueError:
+                    raise db.ValidationError("商品编号必须是整数。")
+                result = db.create_batch(
+                    state.db_path,
+                    title=form.get("title", ""),
+                    mode=form.get("mode", ""),
+                    product_ids=ids,
+                    amount_cents=form.get("amount_cents", ""),
+                )
+        except drill.DrillError as exc:
+            flash(exc.message, "error")
+            return render_drill()
+        except db.ValidationError as exc:
+            flash(exc.message, "error")
+            if exc.details.get("negative_prices"):
+                for item in exc.details["negative_prices"]:
+                    flash(
+                        f"{item['name']}（{item['sku']}）提交后将为 {item['price_cents']} 分（负数）。",
+                        "error",
+                    )
+            return render_drill()
+        flash(
+            f"【演练】已提交批次 #{result['batch_id']}（{result['title']}），"
+            f"涉及 {result['adjustment_count']} 个商品，仅写入第 {state.generation} 代演练库。",
+            "success",
+        )
+        return redirect(url_for("drill_page"))
+
+    @app.post("/drill/undo/<int:batch_id>")
+    def drill_undo(batch_id: int):
+        form = request.form
+        try:
+            pause_ms = max(0, min(int(form.get("pause_ms", "0") or 0), 5000))
+        except ValueError:
+            pause_ms = 0
+
+        def pause(_phase: str) -> None:
+            if pause_ms:
+                time.sleep(pause_ms / 1000)
+
+        try:
+            with manager.pin_for_write(form.get("epoch")) as state:
+                result, _status = recovery.undo_batch(
+                    state.db_path, batch_id, pause_hook=pause
+                )
+        except drill.DrillError as exc:
+            flash(exc.message, "error")
+            return render_drill()
+        except db.ValidationError as exc:
+            flash(exc.message, "error")
+            return render_drill()
+        category = {
+            "success": "success",
+            "cached": "info",
+            "rolled_back": "error",
+            "rejected": "error",
+        }.get(result["status"], "info")
+        flash("【演练】" + (result.get("cache_note") or result.get("message", "")), category)
+        return render_drill(undo_result=result)
+
     # ---- JSON API, useful for scripting and the test suite --------------
     @app.get("/api/state")
     def api_state():
@@ -164,6 +294,100 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.get("/api/undo-attempts")
     def api_attempts():
         return jsonify({"attempts": recovery.undo_attempts(database(), limit=50)})
+
+    # ---- 演练 JSON API ---------------------------------------------------
+    @app.get("/api/drill/status")
+    def api_drill_status():
+        return jsonify(manager.status())
+
+    @app.post("/api/drill/refresh")
+    def api_drill_refresh():
+        payload = request.get_json(silent=True) or {}
+        try:
+            copy_pause_ms = max(
+                0, min(int(payload.get("copy_pause_ms", 0) or 0), drill.MAX_COPY_PAUSE_MS)
+            )
+            fault = payload.get("fault") or None
+            if fault and not app.config["DRILL_ENABLE_FAULTS"]:
+                fault = None
+            info = manager.refresh(copy_pause_ms=copy_pause_ms, fault=fault)
+        except drill.DrillError as exc:
+            return jsonify({"error": exc.message, "details": exc.details}), exc.http_status
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": f"参数格式不正确：{exc}"}), 400
+        return jsonify(info), 201
+
+    @app.get("/api/drill/state")
+    def api_drill_state():
+        state = manager.current()
+        if state is None:
+            return jsonify({"available": False, "generation": None}), 404
+        snapshot = db.state_snapshot(state.db_path)
+        return jsonify(
+            {
+                "available": True,
+                "generation": state.generation,
+                "meta": state.meta,
+                **snapshot,
+            }
+        )
+
+    @app.post("/api/drill/batches")
+    def api_drill_create_batch():
+        payload = request.get_json(silent=True) or {}
+        try:
+            with manager.pin_for_write(payload.get("epoch")) as state:
+                result = db.create_batch(
+                    state.db_path,
+                    title=payload.get("title"),
+                    mode=payload.get("mode", ""),
+                    product_ids=payload.get("product_ids") or [],
+                    amount_cents=payload.get("amount_cents"),
+                    items=payload.get("items"),
+                )
+        except drill.DrillError as exc:
+            return jsonify({"error": exc.message, "details": exc.details}), exc.http_status
+        except db.ValidationError as exc:
+            return jsonify({"error": exc.message, "details": exc.details}), exc.http_status
+        result["generation"] = state.generation
+        return jsonify(result), 201
+
+    @app.post("/api/drill/undo/<int:batch_id>")
+    def api_drill_undo(batch_id: int):
+        payload = request.get_json(silent=True) or {}
+        try:
+            pause_ms = max(0, min(int(payload.get("pause_ms", 0) or 0), 5000))
+        except (TypeError, ValueError):
+            pause_ms = 0
+
+        def pause(_phase: str) -> None:
+            if pause_ms:
+                time.sleep(pause_ms / 1000)
+
+        try:
+            with manager.pin_for_write(payload.get("epoch")) as state:
+                result, status = recovery.undo_batch(
+                    state.db_path, batch_id, pause_hook=pause
+                )
+        except drill.DrillError as exc:
+            return jsonify({"error": exc.message, "details": exc.details}), exc.http_status
+        except db.ValidationError as exc:
+            return jsonify({"error": exc.message, "details": exc.details}), exc.http_status
+        result["generation"] = state.generation
+        return jsonify(result), status
+
+    @app.get("/api/drill/undo-attempts")
+    def api_drill_attempts():
+        state = manager.current()
+        if state is None:
+            return jsonify({"available": False, "attempts": []}), 404
+        return jsonify(
+            {
+                "available": True,
+                "generation": state.generation,
+                "attempts": recovery.undo_attempts(state.db_path, limit=50),
+            }
+        )
 
     @app.get("/healthz")
     def healthz():

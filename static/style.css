@@ -39,6 +39,14 @@ h1 { margin: 0; font-size: 24px; letter-spacing: 0.02em; }
 }
 .status-pill.ok { color: var(--ok); border-color: rgba(52,195,143,.5); background: rgba(52,195,143,.08); }
 .status-pill.warn { color: var(--warn); border-color: rgba(240,180,41,.5); background: rgba(240,180,41,.08); }
+.header-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.drill-link { text-decoration: none; white-space: nowrap; }
+
+.drill-panel { border-color: rgba(106,169,255,.45); }
+.drill-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.drill-meta .badge { margin-left: 0; }
+.refresh-form { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 12px; }
+.refresh-form .btn { justify-self: auto; }
 
 .flashes { padding: 14px 28px 0; display: grid; gap: 8px; }
 .flash {

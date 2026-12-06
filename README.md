@@ -77,6 +77,46 @@ DATABASE=./data/prices.db .venv/bin/gunicorn -w 2 --threads 4 -b 0.0.0.0:8000 ap
   - **同批重交**：命中 `undo_results` 缓存，返回首次成功结果的完整快照（`status: "cached"`，不写任何价格/流水）；
   - **撤销其它批次**：409 拒绝（`status: "rejected"`，审计表记一笔）。
 
+## 演练台：正式库的可写副本
+
+正式纠错前，值班员可以在**演练台**（主页右上角「进入演练台」，路由 `/drill`）用当前正式价目库试一遍补录和撤销，所有演练写入只落在副本里，绝不触碰正式库。
+
+### 副本如何构建
+
+- 点「创建/刷新演练副本」会从正式 SQLite 库用**在线 backup API** 整库复制一份可写副本（`drill/drill-<代>.db`）。
+- 复制在源库的一个读事务快照内完成：**复制开始前已提交的商品、调价流水、撤销回执（`undo_results`）与审计记录来自同一已提交状态**；WAL 下读标记不阻塞正式库，**复制期间正式库照常读写**，复制窗口内新提交的正式调价不会串入本次副本（下次刷新才带入）。
+- 复制先写**临时文件**，通过 `integrity_check`、外键校验、行数/指纹比对后才 `os.replace` 原子改名并切换 `current.json` 指针——**新副本建好才接替旧副本；复制或校验失败只删临时文件，旧副本仍可读可写**。
+- 每次成功刷新 `generation` 加一；旧副本若无在途写入立即回收，若仍被在途请求钉住则等其收尾后回收。
+
+### 换版与在途写入的安全边界
+
+- 演练页每个表单都带隐藏域 `epoch`（= 当前代际）。**换库后，旧页面携带旧 epoch 的演练写入一律 409 退回**（HTML 渲染提示、JSON 返回 `details.code = stale_epoch`），不会产生任何写入。
+- 演练写入在受理时通过 `pin_for_write(epoch)` **钉住具体副本文件路径**：换版前已受理的请求继续持有旧副本路径，其写事务只能在旧副本**收尾**（或被 SQLite 退回），物理上不可能落到新副本或正式库；钉住期间旧副本文件不删除，最后一个钉住释放后才回收。
+- 演练页的调价（`/drill/pricing`、`/api/drill/batches`）与撤销（`/drill/undo/<id>`、`/api/drill/undo/<id>`）复用与正式页完全相同的 `db.create_batch` / `recovery.undo_batch` 逻辑，只是目标库换成被钉住的副本。
+
+### 演练相关接口
+
+| 方法/路径 | 说明 |
+| --- | --- |
+| `GET /drill` | 演练台页面（副本状态、价目、流水、撤销、审计，表单带 epoch） |
+| `POST /drill/refresh` | 表单方式创建/刷新副本（可带 `copy_pause_ms`、自测用 `fault`） |
+| `POST /drill/pricing` | 演练调价（表单，带 `epoch`） |
+| `POST /drill/undo/<id>` | 演练撤销（表单，带 `epoch`、`pause_ms`） |
+| `GET /api/drill/status` | 当前副本代际/是否构建中 |
+| `POST /api/drill/refresh` | 创建/刷新副本；`copy_pause_ms` 撑开复制窗口，`fault=backup|verify` 注入故障（需 `DRILL_ENABLE_FAULTS=1`） |
+| `GET /api/drill/state` | 当前副本完整状态快照 |
+| `POST /api/drill/batches` | 演练调价（JSON，带 `epoch`） |
+| `POST /api/drill/undo/<id>` | 演练撤销（JSON，带 `epoch`） |
+| `GET /api/drill/undo-attempts` | 副本内撤销审计记录 |
+
+`scripts/drill_e2e.py` 对运行中的实例跑演练全流程（创建、演练写隔离、复制窗口内正式调价、复制失败保留旧副本、换版旧 epoch 退回与在途不串库）：
+
+```bash
+python3 scripts/drill_e2e.py http://127.0.0.1:8000
+```
+
+> 部署形态：副本代际是**进程内状态**，因此容器用单 worker 多线程（gunicorn `--workers 1 --threads 8`）；SQLite 写本就由 `BEGIN IMMEDIATE` 串行化，单 worker 不损失写入吞吐，刷新互斥另用 `flock` 兜底。
+
 ## 页面与接口
 
 | 方法/路径 | 说明 |
@@ -103,13 +143,14 @@ pip install -r requirements.txt
 PYTHONPATH=. python3 -m pytest tests -q
 ```
 
-覆盖：整数分解析与拒绝、三种调价方式、负价整批拒绝、撤销跳过选中批次、整批退回、单次成功额度、同批重交缓存、计算期间并发提交纳入重算、计算期间提交导致重放负价整批退回、HTML/JSON 路由。
+覆盖：整数分解析与拒绝、三种调价方式、负价整批拒绝、撤销跳过选中批次、整批退回、单次成功额度、同批重交缓存、计算期间并发提交纳入重算、计算期间提交导致重放负价整批退回、HTML/JSON 路由；以及 `tests/test_drill.py` 的演练副本一致性快照、复制窗口内正式库可写、复制/校验失败保留旧副本、换版旧 epoch 退回、在途写入只在旧副本收尾且不串新副本/正式库、重启接管代际、刷新互斥。
 
 ## 文件
 
 - `db.py`：schema、样例数据、金额解析、重放、批次写入
 - `recovery.py`：撤销 / 恢复计算（预演 + 生效事务、缓存、单次额度）
-- `app.py`：Flask 路由与模板过滤器
-- `templates/index.html`, `static/`：单页界面
+- `drill.py`：演练副本管理（在线 backup 快照、原子换版、epoch 钉住、旧副本回收）
+- `app.py`：Flask 路由与模板过滤器（正式台 + 演练台）
+- `templates/index.html`、`templates/drill.html`、`templates/_partials.html`、`static/`：页面与共用宏
 - `Dockerfile`, `docker-compose.yml`, `requirements.txt`
-- `tests/`, `scripts/e2e.py`
+- `tests/`, `scripts/e2e.py`（恢复演示）、`scripts/drill_e2e.py`（演练演示）

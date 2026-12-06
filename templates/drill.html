@@ -1,0 +1,105 @@
+{% import "_partials.html" as ui %}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>演练台 · 价目表恢复台</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>演练台 <span class="badge info">只写演练库</span></h1>
+    <p class="sub">从正式库在线创建可写副本 · 调价与撤销流程与正式页一致 · 结果不落正式库</p>
+  </div>
+  <div class="header-actions">
+    <a class="btn drill-link" href="{{ url_for('index') }}">← 返回正式台</a>
+  </div>
+</header>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% if messages %}
+    <div class="flashes">
+      {% for category, message in messages %}
+        <div class="flash {{ category }}">{{ message }}</div>
+      {% endfor %}
+    </div>
+  {% endif %}
+{% endwith %}
+
+<section class="card drill-panel">
+  <h2>演练副本</h2>
+  {% if drill_status.available %}
+    <div class="drill-meta">
+      <span class="badge ok">当前第 {{ drill_status.generation }} 代</span>
+      <span class="muted small">
+        建于 {{ drill_status.meta.created_at }} ·
+        {{ drill_status.meta.product_count }} 个商品 ·
+        {{ drill_status.meta.batch_count }} 条流水 ·
+        快照止于批次 #{{ drill_status.meta.max_batch_id }}
+      </span>
+      {% if drill_status.meta.undo_success_batch_id %}
+        <span class="badge seed">副本内已撤销 #{{ drill_status.meta.undo_success_batch_id }}</span>
+      {% endif %}
+      {% if drill_status.refreshing %}<span class="badge danger">副本构建中…</span>{% endif %}
+    </div>
+    <p class="hint">
+      刷新会从正式库当前已提交状态再复制一份新副本；换版后本页（或其它旧标签页）
+      携带旧版本号的演练写入会被退回，请重新打开本页。
+    </p>
+  {% else %}
+    <p class="hint">还没有演练副本。点击下方按钮，从正式库当前已提交状态在线复制一份可写副本；复制期间正式库照常读写。</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('drill_refresh') }}" class="refresh-form">
+    <label class="pause-field">
+      模拟复制耗时
+      <input type="number" name="copy_pause_ms" min="0" max="5000" step="100" value="0"> 毫秒
+    </label>
+    <button type="submit" class="btn primary">
+      {{ '刷新 / 重建演练副本（换新版）' if drill_status.available else '创建演练副本' }}
+    </button>
+  </form>
+</section>
+
+{% if not drill_status.available %}
+<section class="card">
+  <h2>等待副本</h2>
+  <p>请先创建演练副本。正式库当前状态可在<a href="{{ url_for('index') }}">正式台</a>查看。</p>
+</section>
+{% else %}
+{{ ui.undo_result_card(undo_result) }}
+
+<main class="grid">
+  <section class="card span2">
+    <h2>演练现价目表 <span class="muted small">（第 {{ drill_status.generation }} 代副本 · 金额均为整数分）</span></h2>
+    {{ ui.prices_table(products) }}
+  </section>
+
+  <section class="card">
+    <h2>演练批量调价</h2>
+    {{ ui.pricing_form(url_for('drill_submit_pricing'), products, current_generation=drill_status.generation) }}
+  </section>
+</main>
+
+<section class="card">
+  <h2>演练调价流水 <span class="muted small">（第 {{ drill_status.generation }} 代副本）</span></h2>
+  <p class="muted small">只增不删：撤销会把批次标记为 revoked，并跳过该批次重放其余已提交批次。所有写入仅留在演练副本中。</p>
+  {{ ui.batch_list(batches, 'drill_undo', current_generation=drill_status.generation) }}
+</section>
+
+{{ ui.attempts_table(attempts) }}
+{% endif %}
+
+<footer class="foot">
+  <span>演练数据与正式库物理隔离：副本由 SQLite 在线备份生成，换版后旧页面写入按版本号退回。</span>
+  <span>
+    <a href="{{ url_for('api_drill_status') }}">副本状态 JSON</a>
+    {% if drill_status.available %}· <a href="{{ url_for('api_drill_state') }}">副本状态快照</a>{% endif %}
+    · <a href="{{ url_for('index') }}">返回正式台</a>
+  </span>
+</footer>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
